@@ -18,23 +18,32 @@ from typing import Any
 
 import numpy as np
 
+from .agent_log import AgentSessionLogger
 from .audio import wav_bytes_from_float32_mono
 from .database import DatabaseBuilder, get_db
 from .pipelines import MTGPipelineManager, get_pipeline_manager
+from .text_extract import parse_intent_response, parse_react_action_relaxed
 
 LOGGER = logging.getLogger("mtg.agent")
 REACT_MAX_STEPS = int(os.getenv("REACT_MAX_STEPS", "4"))
 PROMPTS_DIR = Path(os.getenv("PROMPTS_DIR", "prompts"))
 
-DEFAULT_INTENT_SYSTEM_PROMPT = """You are a Magic: The Gathering rules judge parser.
-You receive player's questions about cards, mechanics, and rules. You can also receive questions about recommendations for decks.
-You must extract the intent of the player's question and return it in a valid JSON format.
-Return ONLY valid JSON with this exact shape:
-{
-  "cards_mentioned": ["..."],
-  "mechanics_involved": ["..."],
-  "core_interaction": "..."
-}
+DEFAULT_INTENT_SYSTEM_PROMPT = """You extract database search terms from Magic: The Gathering rules questions.
+
+Reply with EXACTLY two lines and nothing else. No explanation, no JSON, no preamble, no reasoning.
+
+Line 1 — card names separated by | (a single - if none)
+Line 2 — rules keywords or mechanics separated by | (a single - if none)
+
+Examples:
+Deflecting Swat
+cost|redirect|instant
+
+Lightning Bolt|Shock
+damage|stack
+
+-
+lands|mana curve|deck building
 """
 
 DEFAULT_REACT_SYSTEM_PROMPT = """You are an MTG judge agent with access to a card_embeddings vector database.
@@ -47,24 +56,6 @@ Each turn, return ONLY JSON using one of these actions:
 """
 
 DEFAULT_FALLBACK_JUDGE_PROMPT = "You are an MTG Level 3 judge. Answer using only provided context."
-
-
-def wav_bytes_from_float32_mono(audio: Any, sample_rate: int) -> bytes:
-    pcm16 = array.array("h")
-    for sample in _float_samples(audio):
-        if sample > 1.0:
-            sample = 1.0
-        elif sample < -1.0:
-            sample = -1.0
-        pcm16.append(int(sample * 32767.0))
-
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm16.tobytes())
-    return buf.getvalue()
 
 
 def load_prompt(filename: str, default: str) -> str:
@@ -85,9 +76,24 @@ def configure_logging() -> None:
 
 @dataclass
 class Intent:
-    cards_mentioned: list[str]
-    mechanics_involved: list[str]
-    core_interaction: str
+    card_names: list[str]
+    keywords: list[str]
+
+    @property
+    def search_terms(self) -> list[str]:
+        return [*self.card_names, *self.keywords]
+
+    def format_for_prompt(self) -> str:
+        cards = "|".join(self.card_names) if self.card_names else "-"
+        keywords = "|".join(self.keywords) if self.keywords else "-"
+        return f"cards: {cards}\nkeywords: {keywords}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "card_names": self.card_names,
+            "keywords": self.keywords,
+            "search_terms": self.search_terms,
+        }
 
 
 @dataclass
@@ -212,30 +218,12 @@ class MTGVoiceAgent:
 
     @staticmethod
     def _parse_json_relaxed(text: str) -> dict[str, Any] | None:
-        action_match = re.search(r'"action"\s*:\s*"(SEARCH|FINAL)"', text, re.IGNORECASE)
-        if not action_match:
-            return None
-        action = action_match.group(1).upper()
-        result: dict[str, Any] = {"action": action}
-        thought_match = re.search(r'"thought"\s*:\s*"(.*?)(?:"|$)', text, re.DOTALL)
-        if thought_match:
-            result["thought"] = thought_match.group(1)
-        if action == "FINAL":
-            answer_match = re.search(r'"answer"\s*:\s*"(.*)', text, re.DOTALL)
-            if answer_match:
-                answer = answer_match.group(1).rstrip().rstrip('"}').rstrip()
-                result["answer"] = answer
-        else:
-            candidates: list[str] = []
-            for match in re.finditer(r'"([^"]{2,})"', text):
-                value = match.group(1)
-                if value.upper() in {"SEARCH", "FINAL", "thought", "action", "candidates"}:
-                    continue
-                if value not in candidates:
-                    candidates.append(value)
-            if candidates:
-                result["candidates"] = candidates[:6]
-        return result
+        return parse_react_action_relaxed(text)
+
+    @classmethod
+    def _parse_intent_response(cls, text: str, question: str) -> Intent:
+        card_names, keywords = parse_intent_response(text, question)
+        return Intent(card_names=card_names, keywords=keywords)
 
     def _recover_react_action(self, raw: str, intent: Intent) -> dict[str, Any]:
         relaxed = self._parse_json_relaxed(raw)
@@ -246,49 +234,146 @@ class MTGVoiceAgent:
         return {
             "thought": "Recovered from invalid model JSON",
             "action": "SEARCH",
-            "candidates": intent.cards_mentioned + intent.mechanics_involved + [intent.core_interaction],
+            "candidates": intent.search_terms,
         }
 
     def _fallback_intent(self, question: str) -> Intent:
-        return Intent(
-            cards_mentioned=[],
-            mechanics_involved=[],
-            core_interaction=question.strip(),
+        card_names, keywords = parse_intent_response("", question)
+        return Intent(card_names=card_names, keywords=keywords)
+
+    def _retrieve_chunks_for_terms(self, terms: list[str]) -> list[dict[str, Any]]:
+        cleaned = [str(term).strip() for term in terms if str(term).strip()]
+        if not cleaned:
+            return []
+        return self.db.query_embeddings_by_terms(
+            cleaned,
+            embed_fn=self.pipelines.embed,
+            limit_per_term=4,
         )
+
+    def _call_llm(
+        self,
+        *,
+        stage: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_new_tokens: int,
+        on_token: Callable[[str], None] | None = None,
+        model: str | None = None,
+        json_mode: bool = False,
+        session_log: AgentSessionLogger | None = None,
+    ) -> str:
+        model_name = (model or self.pipelines.ollama_model).strip()
+        started = time.perf_counter()
+        try:
+            text = self.pipelines.generate_text(
+                system_prompt,
+                user_prompt,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+                on_token=on_token,
+                model=model_name,
+                json_mode=json_mode,
+            )
+            if session_log:
+                session_log.log_llm_interaction(
+                    stage,
+                    model=model_name,
+                    temperature=temperature,
+                    max_new_tokens=max_new_tokens,
+                    json_mode=json_mode,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    response_text=text,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                )
+            return text
+        except RuntimeError as exc:
+            if session_log:
+                session_log.log_llm_interaction(
+                    stage,
+                    model=model_name,
+                    temperature=temperature,
+                    max_new_tokens=max_new_tokens,
+                    json_mode=json_mode,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    error=str(exc),
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                )
+            raise
 
     def extract_intent_from_text(
         self,
         question: str,
         on_token: Callable[[str], None] | None = None,
+        session_log: AgentSessionLogger | None = None,
     ) -> Intent:
         LOGGER.info("Step 2: intent extraction")
+        system_prompt = load_prompt("intent_system.txt", DEFAULT_INTENT_SYSTEM_PROMPT)
+        user_prompt = f"Question:\n{question}"
+        raw_response = ""
+        if session_log:
+            session_log.log_stage("intent_extraction_start", {"question": question})
         try:
-            content = self.pipelines.generate_text(
-                load_prompt("intent_system.txt", DEFAULT_INTENT_SYSTEM_PROMPT),
-                f"Question:\n{question}",
-                temperature=0.1,
-                max_new_tokens=256,
-                on_token=on_token,
-            )
-            data = self._parse_json_block(content)
-        except (json.JSONDecodeError, RuntimeError) as exc:
-            LOGGER.warning("Intent extraction failed, using fallback: %s", exc)
-            return self._fallback_intent(question)
-        return Intent(
-            cards_mentioned=[str(x) for x in data.get("cards_mentioned", [])],
-            mechanics_involved=[str(x) for x in data.get("mechanics_involved", [])],
-            core_interaction=str(data.get("core_interaction", "")).strip() or question,
-        )
+            raw_response = (
+                self._call_llm(
+                    stage="intent_extraction",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=0.0,
+                    max_new_tokens=48,
+                    on_token=on_token,
+                    model=self.pipelines.ollama_intent_model,
+                    session_log=session_log,
+                )
+                or ""
+            ).strip()
+        except RuntimeError as exc:
+            LOGGER.warning("Intent LLM call failed, using heuristics: %s", exc)
+            raw_response = f"<error: {exc}>"
+
+        if raw_response and not raw_response.startswith("<error:"):
+            intent = self._parse_intent_response(raw_response, question)
+        else:
+            intent = self._fallback_intent(question)
+        if session_log:
+            session_log.log_stage("intent_extraction_result", intent.to_dict())
+            session_log.log_intent(system_prompt, user_prompt, raw_response, intent.to_dict())
+        return intent
 
     def transcribe_audio(
         self,
         wav_bytes: bytes,
         on_partial: Callable[[str], None] | None = None,
+        session_log: AgentSessionLogger | None = None,
     ) -> str:
         LOGGER.info("Step 1: Ollama ASR")
         audio, sample_rate = wav_bytes_to_float32_mono(wav_bytes)
         audio = resample_to_16k(audio, sample_rate)
-        return self.pipelines.transcribe(audio, 16000, on_partial=on_partial)
+        if session_log:
+            session_log.log_stage(
+                "transcription_start",
+                {
+                    "input_wav_bytes": len(wav_bytes),
+                    "input_samples": int(audio.shape[0]),
+                    "sample_rate": 16000,
+                    "asr_model": self.pipelines.ollama_asr_model,
+                },
+            )
+        started = time.perf_counter()
+        text = self.pipelines.transcribe(audio, 16000, on_partial=on_partial)
+        if session_log:
+            session_log.log_stage(
+                "transcription_result",
+                {
+                    "duration_ms": int((time.perf_counter() - started) * 1000),
+                    "chars": len(text),
+                    "preview": text[:200],
+                },
+            )
+        return text
 
     @staticmethod
     def _format_chunks(chunks: list[dict[str, Any]]) -> str:
@@ -306,41 +391,85 @@ class MTGVoiceAgent:
         question: str,
         intent: Intent,
         on_token: Callable[[str], None] | None = None,
+        session_log: AgentSessionLogger | None = None,
     ) -> tuple[str, list[dict[str, Any]], ReActTrace]:
         LOGGER.info("Step 3: ReAct RAG loop")
         trace = ReActTrace()
         collected: dict[str, dict[str, Any]] = {}
         observations: list[dict[str, Any]] = []
+        react_system = load_prompt("react_system.txt", DEFAULT_REACT_SYSTEM_PROMPT)
+        if session_log:
+            session_log.log_stage("react_loop_start", {"max_steps": REACT_MAX_STEPS})
+
+        intent_hits = self._retrieve_chunks_for_terms(intent.search_terms)
+        for hit in intent_hits:
+            collected[hit["oracle_id"]] = hit
+        if session_log and intent.search_terms:
+            session_log.log_intent_retrieval(
+                intent.search_terms,
+                intent_hits,
+                total_chunks=len(collected),
+            )
 
         for step in range(1, REACT_MAX_STEPS + 1):
             user_prompt = (
                 f"[Question]\n{question}\n\n"
-                f"[Intent JSON]\n{json.dumps(intent.__dict__, ensure_ascii=True)}\n\n"
+                f"[Intent]\n{intent.format_for_prompt()}\n\n"
                 f"[Observations]\n{json.dumps(observations, ensure_ascii=True)}\n\n"
                 f"[Retrieved Context]\n{self._format_chunks(list(collected.values()))}\n"
             )
-            raw = self.pipelines.generate_text(
-                load_prompt("react_system.txt", DEFAULT_REACT_SYSTEM_PROMPT),
-                user_prompt,
-                temperature=0.1,
-                max_new_tokens=768,
-            )
+            raw = ""
             try:
-                action = self._parse_json_block(raw)
-            except json.JSONDecodeError as exc:
-                LOGGER.warning("ReAct JSON parse failed at step %s: %s", step, exc)
-                action = self._recover_react_action(raw, intent)
+                raw = self._call_llm(
+                    stage=f"react_step_{step}",
+                    system_prompt=react_system,
+                    user_prompt=user_prompt,
+                    temperature=0.0,
+                    max_new_tokens=512,
+                    json_mode=True,
+                    session_log=session_log,
+                )
+            except RuntimeError as exc:
+                LOGGER.warning("ReAct LLM call failed at step %s: %s", step, exc)
+                raw = ""
+
+            if not raw.strip():
+                if collected and step == 1:
+                    action = {"action": "SEARCH", "candidates": intent.search_terms}
+                elif collected:
+                    action = {
+                        "action": "FINAL",
+                        "answer": self._format_chunks(list(collected.values())),
+                    }
+                else:
+                    action = self._recover_react_action("", intent)
+            else:
+                try:
+                    action = self._parse_json_block(raw)
+                except json.JSONDecodeError as exc:
+                    LOGGER.warning("ReAct JSON parse failed at step %s: %s", step, exc)
+                    action = self._recover_react_action(raw, intent)
             trace.steps.append({"step": step, "raw": raw, "parsed": action})
             LOGGER.info("ReAct step %s action=%s", step, action.get("action"))
 
             if str(action.get("action", "")).upper() == "FINAL":
                 answer = str(action.get("answer", "")).strip()
+                if session_log:
+                    session_log.log_react_step(
+                        step,
+                        react_system,
+                        user_prompt,
+                        raw,
+                        action,
+                        total_chunks=len(collected),
+                    )
                 if answer:
                     return answer, list(collected.values()), trace
 
             candidates = action.get("candidates") or []
             if not candidates:
-                candidates = intent.cards_mentioned + intent.mechanics_involved + [intent.core_interaction]
+                candidates = intent.search_terms
+            before = set(collected)
             hits = self.db.query_embeddings_by_terms(
                 [str(c) for c in candidates],
                 embed_fn=self.pipelines.embed,
@@ -348,6 +477,7 @@ class MTGVoiceAgent:
             )
             for hit in hits:
                 collected[hit["oracle_id"]] = hit
+            new_hits = [hit for hit in hits if hit["oracle_id"] not in before]
             observations.append(
                 {
                     "step": step,
@@ -355,20 +485,51 @@ class MTGVoiceAgent:
                     "hits": [{"name": h["name"], "oracle_id": h["oracle_id"]} for h in hits],
                 }
             )
+            if session_log:
+                session_log.log_react_step(
+                    step,
+                    react_system,
+                    user_prompt,
+                    raw,
+                    action,
+                    search_candidates=[str(c) for c in candidates],
+                    new_hits=new_hits,
+                    total_chunks=len(collected),
+                )
 
         LOGGER.info("Step 4: final answer after ReAct max steps")
+        fallback_system = load_prompt("fallback_judge.txt", DEFAULT_FALLBACK_JUDGE_PROMPT)
         fallback_prompt = (
             f"[Question]\n{question}\n\n"
-            f"[Intent JSON]\n{json.dumps(intent.__dict__, ensure_ascii=True)}\n\n"
+            f"[Intent]\n{intent.format_for_prompt()}\n\n"
             f"[Context]\n{self._format_chunks(list(collected.values()))}\n"
         )
-        answer = self.pipelines.generate_text(
-            load_prompt("fallback_judge.txt", DEFAULT_FALLBACK_JUDGE_PROMPT),
-            fallback_prompt,
-            temperature=0.2,
-            max_new_tokens=512,
-            on_token=on_token,
-        )
+        answer = ""
+        try:
+            answer = self._call_llm(
+                stage="fallback_answer",
+                system_prompt=fallback_system,
+                user_prompt=fallback_prompt,
+                temperature=0.0,
+                max_new_tokens=384,
+                on_token=on_token,
+                json_mode=False,
+                session_log=session_log,
+            )
+        except RuntimeError as exc:
+            LOGGER.warning("Fallback LLM call failed: %s", exc)
+        if not answer.strip() and collected:
+            answer = (
+                "I found relevant card context but could not generate a full ruling.\n\n"
+                + self._format_chunks(list(collected.values()))
+            )
+        if session_log:
+            session_log.log_fallback(
+                fallback_system,
+                fallback_prompt,
+                answer,
+                total_chunks=len(collected),
+            )
         return answer, list(collected.values()), trace
 
     def process_question(
@@ -376,20 +537,42 @@ class MTGVoiceAgent:
         question: str,
         on_status: Callable[[str], None] | None = None,
         on_answer_token: Callable[[str], None] | None = None,
+        session_log: AgentSessionLogger | None = None,
     ) -> dict[str, Any]:
-        if on_status:
-            on_status("Extracting intent...")
-        intent = self.extract_intent_from_text(question)
-        if on_status:
-            on_status("Running ReAct RAG...")
-        answer, chunks, trace = self.react_rag_loop(question, intent, on_token=on_answer_token)
-        return {
-            "transcription": question,
-            "intent": intent.__dict__,
-            "chunks": chunks,
-            "react_trace": trace.steps,
-            "answer": answer,
-        }
+        owns_log = session_log is None
+        session_log = session_log or AgentSessionLogger()
+        if owns_log:
+            session_log.begin("question")
+        try:
+            if on_status:
+                on_status("Extracting intent...")
+            if session_log:
+                session_log.log_stage("question_start", {"question": question})
+            intent = self.extract_intent_from_text(question, session_log=session_log)
+            if on_status:
+                on_status("Running ReAct RAG...")
+            answer, chunks, trace = self.react_rag_loop(
+                question,
+                intent,
+                on_token=on_answer_token,
+                session_log=session_log,
+            )
+            result = {
+                "transcription": question,
+                "intent": intent.to_dict(),
+                "chunks": chunks,
+                "react_trace": trace.steps,
+                "answer": answer,
+            }
+            session_log.log_result(result)
+            return result
+        except Exception as exc:
+            if session_log:
+                session_log.log_stage("question_error", {"error": str(exc)})
+            raise
+        finally:
+            if owns_log:
+                session_log.flush()
 
     def process_audio_bytes(
         self,
@@ -398,16 +581,30 @@ class MTGVoiceAgent:
         on_transcript_partial: Callable[[str], None] | None = None,
         on_answer_token: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
-        if on_status:
-            on_status("Transcribing audio...")
-        transcription = self.transcribe_audio(wav_bytes, on_partial=on_transcript_partial)
-        result = self.process_question(
-            transcription,
-            on_status=on_status,
-            on_answer_token=on_answer_token,
-        )
-        result["transcription"] = transcription
-        return result
+        session_log = AgentSessionLogger()
+        session_log.begin("audio")
+        try:
+            if on_status:
+                on_status("Transcribing audio...")
+            transcription = self.transcribe_audio(
+                wav_bytes,
+                on_partial=on_transcript_partial,
+                session_log=session_log,
+            )
+            session_log.log_transcription(transcription, audio_bytes=len(wav_bytes))
+            result = self.process_question(
+                transcription,
+                on_status=on_status,
+                on_answer_token=on_answer_token,
+                session_log=session_log,
+            )
+            result["transcription"] = transcription
+            return result
+        except Exception as exc:
+            session_log.log_stage("audio_error", {"error": str(exc)})
+            raise
+        finally:
+            session_log.flush()
 
 
 def cli() -> None:

@@ -22,3 +22,12 @@ mtg_start() {
 mtg_install() {
   "$ROOT/scripts/start.sh" --install
 }
+
+mtg_docker_build() {
+  "$ROOT/scripts/docker-build.sh" up
+}
+
+mtg_mac_audio() {
+  local py="${1:-/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13}"
+  "$ROOT/scripts/install-mac-audio.sh" "$py"
+}

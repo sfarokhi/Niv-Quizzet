@@ -3,3 +3,5 @@ prompts/
 app-visual.png
 __pycache__/
 .DS_Store
+.env
+logs/

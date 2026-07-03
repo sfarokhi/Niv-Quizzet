@@ -15,9 +15,12 @@ LOGGER = logging.getLogger("mtg.pipelines")
 
 DEFAULT_OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gpt-oss:20b-cloud")
+DEFAULT_OLLAMA_INTENT_MODEL = os.getenv("OLLAMA_INTENT_MODEL", DEFAULT_OLLAMA_MODEL)
+OLLAMA_GENERATION_PROFILE = os.getenv("OLLAMA_GENERATION_PROFILE", "fast").strip().lower()
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
 DEFAULT_OLLAMA_ASR_MODEL = os.getenv(
     "OLLAMA_ASR_MODEL",
-    "hf.co/JamePeng2023/Qwen3-ASR-1.7B-GGUF:BF16",
+    "hf.co/mradermacher/Qwen3-ASR-0.6B-GGUF:Q6_K",
 )
 DEFAULT_OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "all-minilm:l6-v2")
 EMBEDDING_DIM = 384
@@ -51,6 +54,9 @@ class MTGPipelineManager:
     ) -> None:
         self.ollama_host = (ollama_host or os.getenv("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)).strip()
         self.ollama_model = (ollama_model or os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)).strip()
+        self.ollama_intent_model = (
+            os.getenv("OLLAMA_INTENT_MODEL", DEFAULT_OLLAMA_INTENT_MODEL).strip() or self.ollama_model
+        )
         self.ollama_asr_model = (
             ollama_asr_model or os.getenv("OLLAMA_ASR_MODEL", DEFAULT_OLLAMA_ASR_MODEL)
         ).strip()
@@ -218,6 +224,29 @@ class MTGPipelineManager:
         LOGGER.info("Transcription: %s", final_text)
         return final_text
 
+    def _generation_options(
+        self,
+        temperature: float,
+        max_new_tokens: int,
+        *,
+        json_mode: bool = False,
+    ) -> dict[str, Any]:
+        options: dict[str, Any] = {
+            "temperature": max(temperature, 1e-5),
+            "num_predict": max_new_tokens,
+        }
+        if OLLAMA_GENERATION_PROFILE == "fast":
+            options.update(
+                {
+                    "num_ctx": OLLAMA_NUM_CTX,
+                    "top_k": 20,
+                    "top_p": 0.9,
+                }
+            )
+        if json_mode:
+            options["format"] = "json"
+        return options
+
     def generate_text(
         self,
         system: str,
@@ -225,25 +254,27 @@ class MTGPipelineManager:
         temperature: float = 0.2,
         max_new_tokens: int = 512,
         on_token: Callable[[str], None] | None = None,
+        *,
+        model: str | None = None,
+        json_mode: bool = False,
     ) -> str:
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
-        options = {
-            "temperature": max(temperature, 1e-5),
-            "num_predict": max_new_tokens,
-        }
+        model_name = (model or self.ollama_model).strip()
+        options = self._generation_options(temperature, max_new_tokens, json_mode=json_mode)
         LOGGER.info(
-            "Ollama generation model=%s (system=%s chars, user=%s chars)",
-            self.ollama_model,
+            "Ollama generation model=%s profile=%s (system=%s chars, user=%s chars)",
+            model_name,
+            OLLAMA_GENERATION_PROFILE,
             len(system),
             len(user),
         )
 
         if on_token is None:
             response = self.ollama_client.chat(
-                model=self.ollama_model,
+                model=model_name,
                 messages=messages,
                 stream=False,
                 think=False,
@@ -253,12 +284,12 @@ class MTGPipelineManager:
             LOGGER.info("Ollama generation complete (%s chars)", len(text))
             if not text:
                 raise RuntimeError(
-                    f"Ollama model {self.ollama_model} returned an empty response"
+                    f"Ollama model {model_name} returned an empty response"
                 )
             return text
 
         stream = self.ollama_client.chat(
-            model=self.ollama_model,
+            model=model_name,
             messages=messages,
             stream=True,
             think=False,
@@ -277,7 +308,7 @@ class MTGPipelineManager:
         LOGGER.info("Ollama generation complete (%s chars)", len(text))
         if not text:
             raise RuntimeError(
-                f"Ollama model {self.ollama_model} returned an empty response"
+                f"Ollama model {model_name} returned an empty response"
             )
         return text
 

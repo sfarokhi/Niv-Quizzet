@@ -230,8 +230,8 @@ class MTGGui:
         self.backend = backend
         self.root = tk.Tk()
         self.root.title("Niv-Quizzet")
-        self.root.geometry("420x640")
-        self.root.minsize(360, 520)
+        self.root.geometry("360x270")
+        self.root.minsize(320, 240)
         self.root.configure(bg="#111111")
 
         self._recording = False
@@ -248,46 +248,58 @@ class MTGGui:
         outer = tk.Frame(self.root, bg="#111111", padx=16, pady=16)
         outer.pack(fill=tk.BOTH, expand=True)
 
-        self.record_btn = tk.Button(
+        self.soundbar = tk.Canvas(
             outer,
-            text="Hold to Ask",
-            font=("Helvetica", 22, "bold"),
-            bg=RECORD_IDLE_BG,
-            fg=RECORD_FG,
-            activebackground=RECORD_ACTIVE_BG,
-            activeforeground=RECORD_FG,
-            relief=tk.FLAT,
-            bd=0,
+            height=34,
+            bg="#111111",
             highlightthickness=0,
+            bd=0,
             cursor="hand2",
         )
-        self.record_btn.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+        self.soundbar.pack(fill=tk.X, pady=(0, 8))
+        self._soundbar_rect = self.soundbar.create_rectangle(
+            2,
+            4,
+            2,
+            30,
+            fill=RECORD_IDLE_BG,
+            outline="",
+        )
+        self._soundbar_text = self.soundbar.create_text(
+            10,
+            17,
+            text="Hold to Ask",
+            anchor="w",
+            fill=RECORD_FG,
+            font=("Helvetica", 10, "bold"),
+        )
+        self.soundbar.bind("<Configure>", self._on_soundbar_resize)
 
         hint = tk.Label(
             outer,
-            text="Click and hold, or hold Spacebar",
-            font=("Helvetica", 11),
+            text="Click/hold the sound bar, or hold Spacebar",
+            font=("Helvetica", 10),
             bg="#111111",
             fg="#9a9a9a",
         )
-        hint.pack(fill=tk.X, pady=(0, 10))
+        hint.pack(fill=tk.X, pady=(0, 8))
 
         self.status_var = tk.StringVar(value="Ready")
         status = tk.Label(
             outer,
             textvariable=self.status_var,
-            font=("Helvetica", 11),
+            font=("Helvetica", 10),
             bg="#111111",
             fg="#d0d0d0",
             anchor=tk.W,
         )
-        status.pack(fill=tk.X, pady=(0, 8))
+        status.pack(fill=tk.X, pady=(0, 6))
 
         self.response_box = scrolledtext.ScrolledText(
             outer,
-            height=8,
+            height=6,
             wrap=tk.WORD,
-            font=("Helvetica", 12),
+            font=("Helvetica", 10),
             bg="#1c1c1c",
             fg="#f2f2f2",
             insertbackground="#f2f2f2",
@@ -299,9 +311,9 @@ class MTGGui:
         self.response_box.pack(fill=tk.BOTH, expand=False)
 
     def _bind_shortcuts(self) -> None:
-        self.record_btn.bind("<ButtonPress-1>", self._on_hold_start)
-        self.record_btn.bind("<ButtonRelease-1>", self._on_hold_end)
-        self.record_btn.bind("<Leave>", self._on_pointer_leave)
+        self.soundbar.bind("<ButtonPress-1>", self._on_hold_start)
+        self.soundbar.bind("<ButtonRelease-1>", self._on_hold_end)
+        self.soundbar.bind("<Leave>", self._on_pointer_leave)
 
         self.root.bind("<KeyPress-space>", self._on_space_press)
         self.root.bind("<KeyRelease-space>", self._on_space_release)
@@ -367,12 +379,12 @@ class MTGGui:
         else:
             bg = RECORD_IDLE_BG
             text = "Hold to Ask"
-        self.record_btn.configure(
-            bg=bg,
-            activebackground=bg,
-            text=text,
-            state=tk.DISABLED if disabled else tk.NORMAL,
-        )
+        self.soundbar.itemconfigure(self._soundbar_rect, fill=bg)
+        self.soundbar.itemconfigure(self._soundbar_text, text=text)
+        self.soundbar.configure(cursor="arrow" if disabled else "hand2")
+
+    def _on_soundbar_resize(self, event) -> None:
+        self.soundbar.coords(self._soundbar_rect, 2, 4, max(4, event.width - 2), 30)
 
     def _start_record(self) -> None:
         ensure_native_arm64()

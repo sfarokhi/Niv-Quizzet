@@ -109,6 +109,23 @@ load_env() {
   fi
 }
 
+ensure_env_file() {
+  local env_file="$ROOT/.env"
+  local example_file="$ROOT/.env.example"
+
+  if [[ -f "$env_file" ]]; then
+    return 0
+  fi
+
+  if [[ -f "$example_file" ]]; then
+    cp "$example_file" "$env_file"
+    log "Created .env from .env.example (edit as needed)"
+    return 0
+  fi
+
+  die "Missing .env and .env.example. Restore .env.example in the project root."
+}
+
 ensure_docker() {
   resolve_docker || die "Docker CLI not found. Install Docker Desktop."
 
@@ -167,11 +184,12 @@ ensure_backend() {
 
   reconcile_backend_containers
 
-  log "Building and starting Docker backend (compose up --build)..."
-  if ! compose_cmd up -d --build >>"$LOG_FILE" 2>&1; then
+  # shellcheck disable=SC1091
+  source "$ROOT/scripts/docker-build.sh"
+  if ! start_backend >>"$LOG_FILE" 2>&1; then
     log "Compose failed; removing stale containers and retrying..."
     "$DOCKER_BIN" rm -f "$DB_CONTAINER" "$API_CONTAINER" >>"$LOG_FILE" 2>&1 || true
-    compose_cmd up -d --build >>"$LOG_FILE" 2>&1 || die "Docker compose failed. See $LOG_FILE"
+    start_backend >>"$LOG_FILE" 2>&1 || die "Docker compose failed. See $LOG_FILE"
   fi
 
   log "Waiting for API at ${API_URL}..."
@@ -188,17 +206,9 @@ ensure_backend() {
 }
 
 install_mac_deps() {
-  local python_bin="$1"
-  if run_native_python "$python_bin" -c "import dotenv, sounddevice" >/dev/null 2>&1; then
-    log "macOS GUI dependencies already installed"
-    return 0
-  fi
-  log "Installing macOS GUI dependencies (arm64)"
-  run_native_python "$python_bin" -m pip install -q --upgrade pip >>"$LOG_FILE" 2>&1
-  run_native_python "$python_bin" -m pip install -q --no-cache-dir --force-reinstall \
-    -r "$ROOT/scripts/requirements-mac.txt" >>"$LOG_FILE" 2>&1
-  run_native_python "$python_bin" -c "import sounddevice" >>"$LOG_FILE" 2>&1 \
-    || die "Failed to install arm64 audio dependencies. See $LOG_FILE"
+  # shellcheck disable=SC1091
+  source "$ROOT/scripts/install-mac-audio.sh"
+  install_mac_audio_deps "$1"
 }
 
 write_app_icon() {
@@ -273,9 +283,9 @@ export MTG_QUIET=1
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\${PATH:-}"
 export PATH="/Applications/Docker.app/Contents/Resources/bin:\${PATH}"
 if [[ "\$(uname -m)" == "arm64" ]]; then
-  exec /usr/bin/arch -arm64 "$ROOT/scripts/start.sh"
+  exec /usr/bin/arch -arm64 "$ROOT/scripts/launch-gui.sh"
 else
-  exec "$ROOT/scripts/start.sh"
+  exec "$ROOT/scripts/launch-gui.sh"
 fi
 EOF
   chmod +x "$APP_STAGING/Contents/MacOS/launcher"
@@ -315,6 +325,10 @@ main() {
 
   case "${1:-}" in
     --install)
+      local python_bin
+      python_bin="$(find_python_with_tk)" || die \
+        "No Python with tkinter found. Install Python from python.org (includes tkinter), then run: ./scripts/start.sh --install"
+      install_mac_deps "$python_bin"
       install_app
       return 0
       ;;
@@ -323,6 +337,9 @@ main() {
 Usage:
   ./scripts/start.sh            Start backend (if needed) and open the GUI
   ./scripts/start.sh --install  Install "${APP_NAME}" to /Applications
+  ./scripts/launch-gui.sh       Open GUI only (no backend rebuild)
+  ./scripts/docker-build.sh     Build/recreate Docker backend (same as start.sh)
+  ./scripts/install-mac-audio.sh /path/to/python3  Reinstall microphone deps
 
 Logs: ${LOG_FILE}
 EOF
@@ -339,6 +356,8 @@ EOF
 
   load_env
   install_mac_deps "$python_bin"
+  ensure_env_file
+  load_env
   ensure_backend
   launch_gui "$python_bin"
 }

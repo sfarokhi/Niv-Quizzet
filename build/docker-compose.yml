@@ -18,6 +18,8 @@ services:
     build:
       context: ..
       dockerfile: build/Dockerfile
+      args:
+        BUILD_SHA: ${BUILD_SHA:-dev}
     container_name: mtg-app
     restart: unless-stopped
     depends_on:
@@ -29,7 +31,7 @@ services:
       API_HOST: 0.0.0.0
       API_PORT: ${API_PORT:-8080}
       OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
-      OLLAMA_ASR_MODEL: ${OLLAMA_ASR_MODEL:-hf.co/JamePeng2023/Qwen3-ASR-1.7B-GGUF:BF16}
+      OLLAMA_ASR_MODEL: ${OLLAMA_ASR_MODEL:-hf.co/mradermacher/Qwen3-ASR-0.6B-GGUF:Q6_K}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-gpt-oss:20b-cloud}
       OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-all-minilm:l6-v2}
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}

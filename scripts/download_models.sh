@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROMPTS_DIR="${PROMPTS_DIR:-$ROOT/prompts}"
-OLLAMA_ASR_MODEL="${OLLAMA_ASR_MODEL:-hf.co/JamePeng2023/Qwen3-ASR-1.7B-GGUF:BF16}"
+OLLAMA_ASR_MODEL="${OLLAMA_ASR_MODEL:-hf.co/mradermacher/Qwen3-ASR-0.6B-GGUF:Q6_K}"
 
 mkdir -p "$PROMPTS_DIR"
 
