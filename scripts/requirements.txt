@@ -1,0 +1,7 @@
+numpy
+psycopg[binary]
+pgvector
+python-dotenv
+scipy
+flask
+ollama

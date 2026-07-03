@@ -1,0 +1,1 @@
+"""Niv-Quizzet application package."""
